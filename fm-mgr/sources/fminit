@@ -1,6 +1,6 @@
 #! /bin/sh
 #
-# Copyright (c) 2013-2014 Wind River Systems, Inc.
+# Copyright (c) 2013-2014, 2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -17,7 +17,7 @@
 # Short-Description: Fault Manager
 ### END INIT INFO
 
-. /etc/init.d/functions
+. /lib/lsb/init-functions
 
 FMMGR_NAME="fmManager"
 FMMGR="/usr/local/bin/${FMMGR_NAME}"
@@ -63,7 +63,7 @@ case "$1" in
 
         ;;
     stop)
-        status ${FMMGR_NAME} >/dev/null
+        status_of_proc "${FMMGR}" "${FMMGR_NAME}" >/dev/null
         if [ $? -ne 0 ]; then
                 echo "$FMMGR_NAME is not running"
                 RETVAL=0
@@ -75,7 +75,7 @@ case "$1" in
 			killproc -KILL ${FMMGR_NAME}
         	fi
         	/bin/rm -rf $PIDFILE
-		status ${FMMGR_NAME} >/dev/null
+		status_of_proc "${FMMGR}" "${FMMGR_NAME}" >/dev/null
 		if [ $? -ne 0 ]; then
                         echo "Stopped"
                         RETVAL=0
@@ -92,7 +92,7 @@ case "$1" in
         ;;
 
     status)
-        status ${FMMGR_NAME} >/dev/null 
+        status_of_proc "${FMMGR}" "${FMMGR_NAME}" >/dev/null
         RETVAL=$?
         if  [ ! ${RETVAL} -eq 0 ] ; then
                 RETVAL=${NOT_RUNNING}
