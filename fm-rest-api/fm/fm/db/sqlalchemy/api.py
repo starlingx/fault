@@ -6,10 +6,6 @@
 
 """SQLAlchemy storage backend."""
 
-import functools
-import sys
-
-import eventlet
 from oslo_log import log
 from oslo_config import cfg
 from oslo_utils import uuidutils
@@ -48,21 +44,36 @@ def get_backend():
     return Connection()
 
 
+class _SessionContext(object):
+    """Context object handed to oslo.db enginefacade for ONE session scope.
+
+    enginefacade stores its transaction/session state as attributes on the
+    context object it is given. That object must therefore be private to the
+    unit of work executing the transaction, otherwise two concurrent callers
+    sharing one context are treated as nested transactions and the first to
+    finish releases a session the other is still using.
+
+    A fresh instance is created per ``_session_for_read()`` /
+    ``_session_for_write()`` call, so each ``with`` block owns an independent
+    session regardless of whether the request is being executed by an eventlet
+    greenthread or an OS thread. Previously this context was the current
+    greenthread (``eventlet.greenthread.getcurrent()``), which tied correctness
+    to eventlet being the concurrency provider.
+    """
+
+
 def _session_for_read():
-    _context = eventlet.greenthread.getcurrent()
-    return enginefacade.reader.using(_context)
+    return enginefacade.reader.using(_SessionContext())
 
 
 def _session_for_write():
-    _context = eventlet.greenthread.getcurrent()
-    LOG.debug("_session_for_write CONTEXT=%s" % _context)
-    return enginefacade.writer.using(_context)
+    return enginefacade.writer.using(_SessionContext())
 
 
 def _paginate_query(model, limit=None, marker=None, sort_key=None,
-                    sort_dir=None, query=None):
-    if not query:
-        query = model_query(model)
+                    sort_dir=None, query=None, session=None):
+    if query is None:
+        query = model_query(model, session=session)
 
     if not sort_key:
         sort_keys = []
@@ -78,67 +89,28 @@ def _paginate_query(model, limit=None, marker=None, sort_key=None,
     return query.all()
 
 
-def db_session_cleanup(cls):
-    """Class decorator that automatically adds session cleanup to all non-special methods."""
-
-    def method_decorator(method):
-        @functools.wraps(method)
-        def wrapper(self, *args, **kwargs):
-            _context = eventlet.greenthread.getcurrent()
-            exc_info = (None, None, None)
-
-            try:
-                return method(self, *args, **kwargs)
-            except Exception:
-                exc_info = sys.exc_info()
-                raise
-            finally:
-                if (
-                    hasattr(_context, "_db_session_context") and
-                    _context._db_session_context is not None
-                ):
-                    try:
-                        _context._db_session_context.__exit__(*exc_info)
-                    except Exception as e:
-                        LOG.warning(f"Error closing database session: {e}")
-
-                    # Clear the session
-                    _context._db_session = None
-                    _context._db_session_context = None
-
-        return wrapper
-
-    for attr_name in dir(cls):
-        # Skip special methods
-        if not attr_name.startswith("__"):
-            attr = getattr(cls, attr_name)
-            if callable(attr):
-                setattr(cls, attr_name, method_decorator(attr))
-
-    return cls
-
-
 def model_query(model, *args, **kwargs):
-    """Query helper for simpler session usage.
+    """Query helper.
 
-    If the session is already provided in the kwargs, use it. Otherwise,
-    try to get it from thread context. If it's not there, create a new one.
+    The caller is responsible for scoping the session, e.g.::
 
-    :param session: if present, the session to use
+        with _session_for_read() as session:
+            query = model_query(models.Alarm, session=session)
+
+    Requiring the session to be passed in keeps the session lifecycle explicit
+    and tied to the caller's ``with`` block. An earlier implementation cached a
+    session on the current concurrency context and relied on a class decorator
+    to release it, which released sessions still in use by an outer query (see
+    "Fix event_log DB session leak in fm-rest-api", bug 2158012).
+
+    :param session: the session to use (required)
     """
     session = kwargs.get('session')
-    if not session:
-        _context = eventlet.greenthread.getcurrent()
-        if hasattr(_context, '_db_session') and _context._db_session is not None:
-            session = _context._db_session
-        else:
-            session_context = _session_for_read()
-            session = session_context.__enter__()
-            _context._db_session = session
-            # Need to store the session context to call __exit__ method later
-            _context._db_session_context = session_context
-
-        query = session.query(model, *args)
+    if session is None:
+        raise ValueError(
+            "model_query() requires a session; wrap the call in a "
+            "'with _session_for_read()/_session_for_write() as session:' block "
+            "and pass session=session")
 
     return session.query(model, *args)
 
@@ -206,7 +178,6 @@ def add_alarm_degrade_affecting_by_event_suppression(query):
     return query
 
 
-@db_session_cleanup
 class Connection(api.Connection):
     """SqlAlchemy connection."""
 
@@ -231,102 +202,107 @@ class Connection(api.Connection):
 
     @objects.objectify(objects.alarm)
     def alarm_get(self, uuid):
-        query = model_query(models.Alarm)
+        with _session_for_read() as session:
+            query = model_query(models.Alarm, session=session)
 
-        if uuid:
-            query = query.filter_by(uuid=uuid)
+            if uuid:
+                query = query.filter_by(uuid=uuid)
 
-        query = add_alarm_filter_by_event_suppression(query, include_suppress=True)
-        query = add_alarm_mgmt_affecting_by_event_suppression(query)
-        query = add_alarm_degrade_affecting_by_event_suppression(query)
-
-        try:
-            result = query.one()
-        except NoResultFound:
-            raise exceptions.AlarmNotFound(alarm=uuid)
-
-        alarm = result[0]
-        alarm.suppression_status = result[1]
-        alarm.mgmt_affecting = result[2]
-        alarm.degrade_affecting = result[3]
-
-        return alarm
-
-    def alarm_get_by_ids(self, alarm_id, entity_instance_id):
-        query = model_query(models.Alarm)
-        if alarm_id and entity_instance_id:
-            query = query.filter_by(alarm_id=alarm_id)
-            query = query.filter_by(entity_instance_id=entity_instance_id)
-
-            query = query.join(models.EventSuppression,
-                               models.Alarm.alarm_id ==
-                               models.EventSuppression.alarm_id)
+            query = add_alarm_filter_by_event_suppression(query, include_suppress=True)
             query = add_alarm_mgmt_affecting_by_event_suppression(query)
             query = add_alarm_degrade_affecting_by_event_suppression(query)
 
-        try:
-            result = query.one()
-        except NoResultFound:
-            return None
+            try:
+                result = query.one()
+            except NoResultFound:
+                raise exceptions.AlarmNotFound(alarm=uuid)
 
-        alarm = result[0]
-        alarm.mgmt_affecting = result[1]
-        alarm.degrade_affecting = result[2]
+            alarm = result[0]
+            alarm.suppression_status = result[1]
+            alarm.mgmt_affecting = result[2]
+            alarm.degrade_affecting = result[3]
 
-        return alarm
+            return alarm
+
+    def alarm_get_by_ids(self, alarm_id, entity_instance_id):
+        with _session_for_read() as session:
+            query = model_query(models.Alarm, session=session)
+            if alarm_id and entity_instance_id:
+                query = query.filter_by(alarm_id=alarm_id)
+                query = query.filter_by(entity_instance_id=entity_instance_id)
+
+                query = query.join(models.EventSuppression,
+                                   models.Alarm.alarm_id ==
+                                   models.EventSuppression.alarm_id)
+                query = add_alarm_mgmt_affecting_by_event_suppression(query)
+                query = add_alarm_degrade_affecting_by_event_suppression(query)
+
+            try:
+                result = query.one()
+            except NoResultFound:
+                return None
+
+            alarm = result[0]
+            alarm.mgmt_affecting = result[1]
+            alarm.degrade_affecting = result[2]
+
+            return alarm
 
     @objects.objectify(objects.alarm)
     def alarm_get_all(self, uuid=None, alarm_id=None, entity_type_id=None,
                       entity_instance_id=None, severity=None, alarm_type=None,
                       limit=None, include_suppress=False):
-        query = model_query(models.Alarm, read_deleted="no")
-        query = query.order_by(asc(models.Alarm.severity),
-                               asc(models.Alarm.entity_instance_id),
-                               asc(models.Alarm.id))
-        if uuid is not None:
-            query = query.filter(models.Alarm.uuid.contains(uuid))
-        if alarm_id is not None:
-            query = query.filter(models.Alarm.alarm_id.contains(alarm_id))
-        if entity_type_id is not None:
-            query = query.filter(models.Alarm.entity_type_id.contains(
-                entity_type_id))
-        if entity_instance_id is not None:
-            query = query.filter(models.Alarm.entity_instance_id.contains(
-                entity_instance_id))
-        if severity is not None:
-            query = query.filter(models.Alarm.severity.contains(severity))
-        if alarm_type is not None:
-            query = query.filter(models.Alarm.alarm_type.contains(alarm_type))
-        query = add_alarm_filter_by_event_suppression(query, include_suppress)
-        query = add_alarm_mgmt_affecting_by_event_suppression(query)
-        query = add_alarm_degrade_affecting_by_event_suppression(query)
-        if limit is not None:
-            query = query.limit(limit)
-        alarm_list = []
-        try:
-            results = query.all()
-            for result in results:
-                alarm = result[0]
-                alarm.suppression_status = result[1]
-                alarm.mgmt_affecting = result[2]
-                alarm.degrade_affecting = result[3]
-                alarm_list.append(alarm)
-        except UnicodeDecodeError:
-            LOG.error("UnicodeDecodeError occurred, "
-                      "return an empty alarm list.")
-        return alarm_list
+        with _session_for_read() as session:
+            query = model_query(models.Alarm, session=session, read_deleted="no")
+            query = query.order_by(asc(models.Alarm.severity),
+                                   asc(models.Alarm.entity_instance_id),
+                                   asc(models.Alarm.id))
+            if uuid is not None:
+                query = query.filter(models.Alarm.uuid.contains(uuid))
+            if alarm_id is not None:
+                query = query.filter(models.Alarm.alarm_id.contains(alarm_id))
+            if entity_type_id is not None:
+                query = query.filter(models.Alarm.entity_type_id.contains(
+                    entity_type_id))
+            if entity_instance_id is not None:
+                query = query.filter(models.Alarm.entity_instance_id.contains(
+                    entity_instance_id))
+            if severity is not None:
+                query = query.filter(models.Alarm.severity.contains(severity))
+            if alarm_type is not None:
+                query = query.filter(models.Alarm.alarm_type.contains(alarm_type))
+            query = add_alarm_filter_by_event_suppression(query, include_suppress)
+            query = add_alarm_mgmt_affecting_by_event_suppression(query)
+            query = add_alarm_degrade_affecting_by_event_suppression(query)
+            if limit is not None:
+                query = query.limit(limit)
+            alarm_list = []
+            try:
+                results = query.all()
+                for result in results:
+                    alarm = result[0]
+                    alarm.suppression_status = result[1]
+                    alarm.mgmt_affecting = result[2]
+                    alarm.degrade_affecting = result[3]
+                    alarm_list.append(alarm)
+            except UnicodeDecodeError:
+                LOG.error("UnicodeDecodeError occurred, "
+                          "return an empty alarm list.")
+            return alarm_list
 
     @objects.objectify(objects.alarm)
     def alarm_get_list(self, limit=None, marker=None,
                        sort_key=None, sort_dir=None,
                        include_suppress=False):
-        query = model_query(models.Alarm)
-        query = add_alarm_filter_by_event_suppression(query, include_suppress)
-        query = add_alarm_mgmt_affecting_by_event_suppression(query)
-        query = add_alarm_degrade_affecting_by_event_suppression(query)
+        with _session_for_read() as session:
+            query = model_query(models.Alarm, session=session)
+            query = add_alarm_filter_by_event_suppression(query, include_suppress)
+            query = add_alarm_mgmt_affecting_by_event_suppression(query)
+            query = add_alarm_degrade_affecting_by_event_suppression(query)
 
-        return _paginate_query(models.Alarm, limit, marker,
-                               sort_key, sort_dir, query)
+            return _paginate_query(models.Alarm, limit, marker,
+                                   sort_key, sort_dir, query,
+                                   session=session)
 
     def alarm_update(self, id, values):
         with _session_for_write() as session:
@@ -368,7 +344,7 @@ class Connection(api.Connection):
         count = self.event_log_get_count()
         max_log = config.get_max_event_log()
         if count >= int(max_log):
-            self.delete_oldest_event_log()
+            self._trim_event_log(int(max_log))
         with _session_for_write() as session:
             try:
                 session.add(event_log)
@@ -378,12 +354,9 @@ class Connection(api.Connection):
             return event_log
 
     def event_log_get_count(self):
-        query = model_query(models.EventLog)
-        return query.count()
-
-    def delete_oldest_event_log(self):
-        result = self.event_log_get_oldest()
-        self.event_log_delete(result['id'])
+        with _session_for_read() as session:
+            query = model_query(models.EventLog, session=session)
+            return query.count()
 
     def event_log_delete(self, id):
         with _session_for_write() as session:
@@ -395,30 +368,47 @@ class Connection(api.Connection):
                 raise exceptions.EventLogNotFound(eventLog=id)
             query.delete()
 
-    def event_log_get_oldest(self):
-        query = model_query(models.EventLog)
-        result = query.order_by(asc(models.EventLog.created_at)).limit(1).one()
-        return result
+    def _trim_event_log(self, max_log):
+        """Delete the oldest event logs so that one more fits in max_log.
+
+        The count is taken again here and as many rows are deleted as it
+        takes. Concurrent creates can each pass the count check in
+        event_log_create() and pick the same oldest rows: a row another
+        create already deleted is simply not deleted twice, and a log left
+        over the maximum by such a burst is brought back by the next create.
+        """
+        with _session_for_write() as session:
+            query = model_query(models.EventLog, session=session)
+            excess = query.count() - max_log + 1
+            if excess <= 0:
+                return
+            oldest = (query.with_entities(models.EventLog.id)
+                      .order_by(asc(models.EventLog.created_at))
+                      .limit(excess).subquery())
+            model_query(models.EventLog, session=session).filter(
+                models.EventLog.id.in_(oldest.select())).delete(
+                    synchronize_session=False)
 
     @objects.objectify(objects.event_log)
     def event_log_get(self, uuid):
-        query = model_query(models.EventLog)
+        with _session_for_read() as session:
+            query = model_query(models.EventLog, session=session)
 
-        if uuid:
-            query = query.filter_by(uuid=uuid)
+            if uuid:
+                query = query.filter_by(uuid=uuid)
 
-        query = add_event_log_filter_by_event_suppression(query,
-                                                          include_suppress=True)
+            query = add_event_log_filter_by_event_suppression(query,
+                                                              include_suppress=True)
 
-        try:
-            result = query.one()
-        except NoResultFound:
-            raise exceptions.EventLogNotFound(eventLog=uuid)
+            try:
+                result = query.one()
+            except NoResultFound:
+                raise exceptions.EventLogNotFound(eventLog=uuid)
 
-        event = result[0]
-        event.suppression_status = result[1]
+            event = result[0]
+            event.suppression_status = result[1]
 
-        return event
+            return event
 
     def _addEventTypeToQuery(self, query, evtType="ALL"):
         if evtType is None or not (evtType in ["ALL", "ALARM", "LOG"]):
@@ -497,38 +487,41 @@ class Connection(api.Connection):
 
     @objects.objectify(objects.event_suppression)
     def event_suppression_get(self, id):
-        query = model_query(models.EventSuppression)
-        if uuidutils.is_uuid_like(id):
-            query = query.filter_by(uuid=id)
-        else:
-            query = query.filter_by(id=id)
+        with _session_for_read() as session:
+            query = model_query(models.EventSuppression, session=session)
+            if uuidutils.is_uuid_like(id):
+                query = query.filter_by(uuid=id)
+            else:
+                query = query.filter_by(id=id)
 
-        try:
-            result = query.one()
-        except NoResultFound:
-            raise exceptions.InvalidParameterValue(
-                err="No event suppression entry found for %s" % id)
+            try:
+                result = query.one()
+            except NoResultFound:
+                raise exceptions.InvalidParameterValue(
+                    err="No event suppression entry found for %s" % id)
 
-        return result
+            return result
 
     @objects.objectify(objects.event_suppression)
     def event_suppression_get_all(self, uuid=None, alarm_id=None,
                                   description=None, suppression_status=None, limit=None,
                                   sort_key=None, sort_dir=None):
-        query = model_query(models.EventSuppression, read_deleted="no")
-        if uuid is not None:
-            query = query.filter_by(uuid=uuid)
-        if alarm_id is not None:
-            query = query.filter_by(alarm_id=alarm_id)
-        if description is not None:
-            query = query.filter_by(description=description)
-        if suppression_status is not None:
-            query = query.filter_by(suppression_status=suppression_status)
+        with _session_for_read() as session:
+            query = model_query(models.EventSuppression, session=session, read_deleted="no")
+            if uuid is not None:
+                query = query.filter_by(uuid=uuid)
+            if alarm_id is not None:
+                query = query.filter_by(alarm_id=alarm_id)
+            if description is not None:
+                query = query.filter_by(description=description)
+            if suppression_status is not None:
+                query = query.filter_by(suppression_status=suppression_status)
 
-        query = query.filter_by(set_for_deletion=False)
+            query = query.filter_by(set_for_deletion=False)
 
-        return _paginate_query(models.EventSuppression, limit, None,
-                               sort_key, sort_dir, query)
+            return _paginate_query(models.EventSuppression, limit, None,
+                                   sort_key, sort_dir, query,
+                                   session=session)
 
     @objects.objectify(objects.event_suppression)
     def event_suppression_update(self, uuid, values):

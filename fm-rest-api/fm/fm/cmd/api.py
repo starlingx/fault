@@ -8,9 +8,8 @@
 import ipaddress
 import sys
 import subprocess  # nosec B404
+import time
 
-import eventlet
-eventlet.monkey_patch(os=False)
 
 from oslo_config import cfg
 from oslo_log import log as logging
@@ -103,7 +102,7 @@ def _wait_for_host_dns_resolution(host, interval=1, retries=90):
         LOG.info("Attempt %d/%d failed to resolve %s", attempt, retries, host)
 
         if attempt < retries:
-            eventlet.sleep(interval)
+            time.sleep(interval)
 
     LOG.warning("DNS did not resolve %s after %d retries", host, retries)
 

@@ -35,7 +35,7 @@ def save_and_reraise_exception():
 
     In some cases the exception context can be cleared, resulting in None
     being attempted to be re-raised after an exception handler is run. This
-    can happen when eventlet switches greenthreads or when running an
+    can happen when the concurrency context switches or when running an
     exception handler, code raises and catches an exception. In both
     cases the exception context will be cleared.
 

@@ -176,7 +176,7 @@ class TestCmdApiCover(unittest.TestCase):
         from fm.cmd import api
         with mock.patch.object(api, '_resolve_host_once',
                                return_value=None):
-            with mock.patch('eventlet.sleep'):
+            with mock.patch('time.sleep'):
                 api._wait_for_host_dns_resolution(
                     'ctrl.internal', retries=2)
 

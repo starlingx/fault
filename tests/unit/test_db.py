@@ -173,11 +173,13 @@ class TestDbApiFunctions(unittest.TestCase):
     def test_model_query(self):
         from fm.db.sqlalchemy import api
         model = mock.MagicMock()
-        ctx = mock.MagicMock()
-        ctx._db_session = mock.MagicMock()
-        with mock.patch('eventlet.greenthread.getcurrent',
-                        return_value=ctx):
-            self.assertIsNotNone(api.model_query(model))
+        session = mock.MagicMock()
+        self.assertIsNotNone(api.model_query(model, session=session))
+
+    def test_model_query_requires_session(self):
+        """model_query must refuse to create an implicit session."""
+        from fm.db.sqlalchemy import api
+        self.assertRaises(ValueError, api.model_query, mock.MagicMock())
 
 
 class TestDbMigration(unittest.TestCase):
