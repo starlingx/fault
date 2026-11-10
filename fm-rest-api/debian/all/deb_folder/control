@@ -30,9 +30,9 @@ Section: libs
 Architecture: any
 Depends: ${python3:Depends},
  ${misc:Depends},
- python3-eventlet,
  python3-webob,
- python3-paste
+ python3-paste,
+ python3-gunicorn
 Description: Fault Management Openstack REST API
  This package contains the Openstack REST API for fault management.
 

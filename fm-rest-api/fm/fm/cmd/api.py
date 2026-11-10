@@ -5,6 +5,15 @@
 #
 
 
+# NOTE(eventlet-removal): select the oslo.service THREADING backend before
+# anything imports oslo_service.service, which would otherwise lock the backend
+# to eventlet (observed in the log as "Loading backend: eventlet"). fm-api no
+# longer serves through oslo_service.wsgi - it is served by gunicorn below - so
+# nothing here needs the eventlet backend. This must stay above the other
+# imports; the first import of oslo_service.service fixes the choice.
+from oslo_service import backend as _oslo_backend
+_oslo_backend.init_backend(_oslo_backend.BackendType.THREADING)
+
 import ipaddress
 import sys
 import subprocess  # nosec B404
@@ -14,9 +23,10 @@ import time
 from oslo_config import cfg
 from oslo_log import log as logging
 from oslo_service import systemd
-from oslo_service import wsgi
 
 import logging as std_logging
+
+from gunicorn.app import base as gunicorn_base
 
 from fm.common.i18n import _
 from fm.api import app
@@ -31,6 +41,9 @@ api_opts = [
                help=_('listen port for fm api')),
     cfg.IntOpt('api_workers', default=2,
                help=_("number of api workers")),
+    cfg.IntOpt('api_threads', default=25,
+               help=_("number of threads per api worker. Replaces the "
+                      "concurrency the eventlet GreenPool used to provide.")),
     cfg.IntOpt('limit_max',
                default=2000,
                help='the maximum number of items returned in a single '
@@ -42,6 +55,37 @@ CONF = cfg.CONF
 
 
 LOG = logging.getLogger(__name__)
+
+
+class _GunicornApp(gunicorn_base.BaseApplication):
+    """Serve an already-built WSGI app under gunicorn.
+
+    NOTE(eventlet-removal): fm-api used to serve through
+    ``oslo_service.wsgi.Server``, which *is* eventlet - it builds an
+    ``eventlet.GreenPool`` and calls ``eventlet.listen``/``eventlet.spawn``.
+    oslo.service deliberately does not provide a threading equivalent (its
+    ``backend/_threading/`` ships no wsgi module) because serving HTTP from
+    oslo.service is deprecated and slated for removal. So the WSGI app is
+    handed to a real WSGI server instead, which is already the pattern used
+    on this platform for barbican-api and keystone.
+
+    gthread workers are used rather than the default sync worker so that one
+    slow request does not block the others, which is the concurrency the
+    eventlet GreenPool used to provide.
+    """
+
+    def __init__(self, application, options):
+        self._application = application
+        self._options = options or {}
+        super(_GunicornApp, self).__init__()
+
+    def load_config(self):
+        for key, value in self._options.items():
+            if value is not None:
+                self.cfg.set(key, value)
+
+    def load(self):
+        return self._application
 
 
 def _resolve_host_once(host, record_type):
@@ -128,14 +172,27 @@ def main():
              {'host': host, 'port': port, 'workers': workers})
     _wait_for_host_dns_resolution(host)
     systemd.notify_once()
-    service = wsgi.Server(CONF, CONF.prog, application, host, port)
-
-    app.serve(service, CONF, workers)
 
     LOG.debug("Configuration:")
     CONF.log_opt_values(LOG, std_logging.DEBUG)
 
-    app.wait()
+    # proc_name is set so the process title still contains "fm-api": pmon's
+    # lsb status check greps the process listing for the service name, and
+    # gunicorn would otherwise retitle the process to just "gunicorn: master".
+    _GunicornApp(application, {
+        'bind': ('[%s]:%s' % (host, port)) if (':' in str(host) and not str(host).startswith('[')) else ('%s:%s' % (host, port)),
+        'workers': workers,
+        'worker_class': 'gthread',
+        'threads': CONF.api.api_threads,
+        'proc_name': 'fm-api',
+        'timeout': 75,
+        'graceful_timeout': 30,
+        'keepalive': 2,
+        'backlog': 2048,
+        'accesslog': None,
+        'errorlog': '-',
+        'loglevel': 'info',
+    }).run()
 
 
 if __name__ == '__main__':
