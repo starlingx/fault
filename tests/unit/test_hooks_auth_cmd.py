@@ -138,62 +138,37 @@ class TestAuthTokenCover(unittest.TestCase):
 class TestCmdApiCover(unittest.TestCase):
     """Cover cmd/api.py."""
 
-    def test_resolve_host_once_success(self):
+    def test_resolve_literal_returned_as_given(self):
         from fm.cmd import api
-        with mock.patch('subprocess.run') as mr:
-            mr.return_value = mock.MagicMock(
-                returncode=0, stdout='10.0.0.1\n', stderr='')
-            r = api._resolve_host_once('host.internal', 'A')
-            self.assertEqual(r, '10.0.0.1')
+        with mock.patch('socket.getaddrinfo') as gai:
+            self.assertEqual('10.0.0.1', api._resolve_bind_host('10.0.0.1'))
+            self.assertEqual('fd00::1', api._resolve_bind_host('fd00::1'))
+            self.assertEqual('fd00::1', api._resolve_bind_host('[fd00::1]'))
+            gai.assert_not_called()
 
-    def test_resolve_host_once_ipv6(self):
+    def test_resolve_waits_then_resolves(self):
+        import socket
         from fm.cmd import api
-        with mock.patch('subprocess.run') as mr:
-            mr.return_value = mock.MagicMock(
-                returncode=0, stdout='fd00::1\n', stderr='')
-            r = api._resolve_host_once('host.internal', 'AAAA')
-            self.assertEqual(r, 'fd00::1')
+        answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, '',
+                   ('10.0.0.1', 0))]
+        with mock.patch('socket.getaddrinfo',
+                        side_effect=[socket.gaierror(-5, 'no'), answer]), \
+                mock.patch.object(api.time, 'sleep') as sl:
+            self.assertEqual('10.0.0.1',
+                             api._resolve_bind_host('ctrl.internal',
+                                                    retries=3))
+            sl.assert_called_once()
 
-    def test_resolve_host_once_no_result(self):
+    def test_resolve_never_resolves_raises(self):
+        import socket
         from fm.cmd import api
-        with mock.patch('subprocess.run') as mr:
-            mr.return_value = mock.MagicMock(
-                returncode=0, stdout='\n', stderr='')
-            r = api._resolve_host_once('host.internal', 'A')
-            self.assertIsNone(r)
-
-    def test_resolve_host_once_error(self):
-        from fm.cmd import api
-        with mock.patch('subprocess.run') as mr:
-            mr.return_value = mock.MagicMock(
-                returncode=1, stdout='', stderr='err')
-            r = api._resolve_host_once('host.internal', 'A')
-            self.assertIsNone(r)
-
-    def test_resolve_host_once_exception(self):
-        from fm.cmd import api
-        with mock.patch('subprocess.run', side_effect=OSError("no")):
-            r = api._resolve_host_once('host.internal', 'A')
-            self.assertIsNone(r)
-
-    def test_wait_not_internal(self):
-        from fm.cmd import api
-        api._wait_for_host_dns_resolution('localhost')
-
-    def test_wait_resolves(self):
-        from fm.cmd import api
-        with mock.patch.object(api, '_resolve_host_once',
-                               return_value='10.0.0.1'):
-            api._wait_for_host_dns_resolution(
-                'ctrl.internal', retries=1)
-
-    def test_wait_fails(self):
-        from fm.cmd import api
-        with mock.patch.object(api, '_resolve_host_once',
-                               return_value=None):
-            with mock.patch('time.sleep'):
-                api._wait_for_host_dns_resolution(
-                    'ctrl.internal', retries=2)
+        with mock.patch('socket.getaddrinfo',
+                        side_effect=socket.gaierror(-5, 'no')) as gai, \
+                mock.patch.object(api.time, 'sleep') as sl:
+            self.assertRaises(socket.gaierror, api._resolve_bind_host,
+                              'ctrl.internal', retries=3)
+            self.assertEqual(3, gai.call_count)
+            self.assertEqual(2, sl.call_count)
 
 
 class TestControllerUtilsCover(unittest.TestCase):
@@ -283,3 +258,111 @@ class TestControllerUtilsCover(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestFmApiBindAddress(unittest.TestCase):
+    """fm-api binds the first getaddrinfo(AF_UNSPEC) answer, like eventlet."""
+
+    def _resolve(self, *families_addrs):
+        import socket
+        from fm.cmd import api
+        answer = [(fam, socket.SOCK_STREAM, 6, '', (addr, 0))
+                  for fam, addr in families_addrs]
+        with mock.patch('socket.getaddrinfo', return_value=answer) as gai:
+            addr = api._resolve_bind_host('controller-0.internal')
+            gai.assert_called_once_with('controller-0.internal', None,
+                                        socket.AF_UNSPEC, socket.SOCK_STREAM)
+            return addr
+
+    def test_ipv6_only(self):
+        import socket
+        self.assertEqual('fd00:204::2',
+                         self._resolve((socket.AF_INET6, 'fd00:204::2')))
+
+    def test_ipv4_only(self):
+        import socket
+        self.assertEqual('192.168.204.2',
+                         self._resolve((socket.AF_INET, '192.168.204.2')))
+
+    def test_dual_stack_binds_first_answer_only(self):
+        import socket
+        self.assertEqual('fd00:204::2',
+                         self._resolve((socket.AF_INET6, 'fd00:204::2'),
+                                       (socket.AF_INET, '192.168.204.2')))
+
+    def test_bind_string_brackets_ipv6(self):
+        from fm.cmd import api
+        self.assertEqual('[fd00::2]:18002', api._bind_string('fd00::2', 18002))
+        self.assertEqual('10.0.0.2:18002', api._bind_string('10.0.0.2', 18002))
+
+    def test_main_exits_when_bind_host_never_resolves(self):
+        import socket
+        from fm.cmd import api
+        with mock.patch.object(api, 'config'), \
+                mock.patch.object(api, 'app'), \
+                mock.patch.object(api, 'CONF') as conf, \
+                mock.patch.object(api, '_resolve_bind_host',
+                                  side_effect=socket.gaierror(-5, 'no')), \
+                mock.patch.object(api, '_GunicornApp') as gapp, \
+                mock.patch.object(api.systemd, 'notify_once') as notify:
+            conf.api.bind_host = 'controller-0.internal'
+            conf.api.bind_port = 18002
+            conf.api.api_workers = 2
+            with self.assertRaises(SystemExit) as cm:
+                api.main()
+            self.assertEqual(1, cm.exception.code)
+            gapp.assert_not_called()
+            notify.assert_not_called()
+
+
+class TestFmApiGunicornLogging(unittest.TestCase):
+    """gunicorn's error log reaches fm-api.log (oslo.log root handlers)."""
+
+    def test_error_log_propagates_without_own_handlers(self):
+        from gunicorn.config import Config
+
+        from fm.cmd import api
+
+        lg = api._OsloLogger(Config())
+        self.assertEqual([], lg.error_log.handlers)
+        self.assertTrue(lg.error_log.propagate)
+
+    def test_bind_failure_reaches_root_logger(self):
+        import logging as std_logging
+
+        from gunicorn.config import Config
+
+        from fm.cmd import api
+
+        lg = api._OsloLogger(Config())
+        with self.assertLogs(level='ERROR') as cm:
+            lg.error("Connection in use: ('fd55:1::5', 18002)")
+        self.assertIn('Connection in use', cm.output[0])
+        self.assertIsInstance(lg.error_log, std_logging.Logger)
+
+    def test_gunicorn_options_use_oslo_logger(self):
+        from fm.cmd import api
+
+        captured = {}
+
+        class _App(object):
+            def __init__(self, application, options):
+                captured.update(options)
+
+            def run(self):
+                pass
+
+        with mock.patch.object(api, '_GunicornApp', _App), \
+                mock.patch.object(api, 'config'), \
+                mock.patch.object(api, 'app'), \
+                mock.patch.object(api, 'CONF') as conf, \
+                mock.patch.object(api.systemd, 'notify_once'), \
+                mock.patch.object(api, '_resolve_bind_host',
+                                  return_value='10.0.0.5'):
+            conf.api.bind_host = 'controller-0.internal'
+            conf.api.bind_port = 18002
+            conf.api.api_workers = 2
+            conf.api.api_threads = 25
+            api.main()
+        self.assertIs(api._OsloLogger, captured['logger_class'])
+        self.assertEqual('10.0.0.5:18002', captured['bind'])

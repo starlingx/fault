@@ -14,9 +14,8 @@
 from oslo_service import backend as _oslo_backend
 _oslo_backend.init_backend(_oslo_backend.BackendType.THREADING)
 
-import ipaddress
+import socket
 import sys
-import subprocess  # nosec B404
 import time
 
 
@@ -27,6 +26,7 @@ from oslo_service import systemd
 import logging as std_logging
 
 from gunicorn.app import base as gunicorn_base
+from gunicorn import glogging
 
 from fm.common.i18n import _
 from fm.api import app
@@ -55,6 +55,23 @@ CONF = cfg.CONF
 
 
 LOG = logging.getLogger(__name__)
+
+
+class _OsloLogger(glogging.Logger):
+    """gunicorn's own messages (bind errors, worker boot/exit) into fm-api.log.
+
+    gunicorn's "gunicorn.error" logger gets its own handlers and does not
+    propagate, so with errorlog '-' its lines went to stderr, which the init
+    script's start-stop-daemon -b discards: a failed bind left no trace in
+    fm-api.log. Drop those handlers and let the records propagate to the root
+    logger that oslo.log configured. Same as sysinv-api.
+    """
+
+    def setup(self, cfg):
+        super(_OsloLogger, self).setup(cfg)
+        for handler in list(self.error_log.handlers):
+            self.error_log.removeHandler(handler)
+        self.error_log.propagate = True
 
 
 class _GunicornApp(gunicorn_base.BaseApplication):
@@ -88,67 +105,56 @@ class _GunicornApp(gunicorn_base.BaseApplication):
         return self._application
 
 
-def _resolve_host_once(host, record_type):
+def _resolve_bind_host(host, interval=1, retries=90):
+    """Return ``host`` as a literal address for a gunicorn bind string.
 
-    try:
-        result = subprocess.run(  # nosec B603
-            ["/usr/bin/dig", "+short", record_type, host],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=5,
-            check=False
-        )
-    except Exception as e:
-        # Ignore IPv6 errors in IPv4 scenarios
-        LOG.debug("Unexpected error resolving (%s) %s: %s", record_type, host, e)
-        return None
+    NOTE(eventlet-removal): gunicorn infers the socket family from the bind
+    string: a literal IPv6 address yields AF_INET6, while any hostname yields
+    AF_INET. After unlock bind_host is a name such as controller-0.internal,
+    which on an IPv6-only system has only an AAAA record, so binding the name
+    fails with "No address associated with hostname". eventlet.listen()
+    resolved with AF_UNSPEC and bound the first answer, so it never hit this.
+    Resolve the same way here (one getaddrinfo(AF_UNSPEC) lookup, first
+    answer) and hand gunicorn the literal; _bind_string() brackets IPv6.
+    This is the same resolution sysinv-api and the DC APIs use.
 
-    if result.returncode != 0:
-        LOG.warning(
-            "dig error for (%s) %s (code=%d): %s",
-            record_type,
-            host,
-            result.returncode,
-            (result.stderr.strip() if result.stderr else "")
-        )
-        return None
-
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    fm-api is started by systemd while dnsmasq is managed by SM and may not
+    answer yet, so wait for the name. If it never resolves, re-raise
+    gaierror: main() exits non-zero and pmon restarts fm-api.
+    """
+    h = str(host).strip('[]')
+    for family in (socket.AF_INET, socket.AF_INET6):
         try:
-            ipaddress.ip_address(line)
-            return line
-        except ValueError:
-            continue
-    return None
-
-
-def _wait_for_host_dns_resolution(host, interval=1, retries=90):
-
-    # just execute the DNS resolution for FQDN
-    # i.e: ( controller-0.internal )
-    if not host.endswith(".internal"):
-        return
-
-    LOG.info("Waiting for DNS resolution of %s (%d retries)...", host, retries)
-
+            socket.inet_pton(family, h)
+            return h  # already a literal address; nothing to resolve
+        except (OSError, ValueError):
+            pass
+    last = None
     for attempt in range(1, retries + 1):
-        ip = _resolve_host_once(host, "A")
-        if not ip:
-            ip = _resolve_host_once(host, "AAAA")
-        if ip:
-            LOG.info("DNS resolved %s -> %s", host, ip)
-            return
+        try:
+            addr = socket.getaddrinfo(h, None, socket.AF_UNSPEC,
+                                      socket.SOCK_STREAM)[0][4][0]
+            if attempt > 1:
+                LOG.info("Resolved bind host %s -> %s after %d attempt(s)",
+                         h, addr, attempt)
+            else:
+                LOG.info("Resolved bind host %s -> %s", h, addr)
+            return addr
+        except socket.gaierror as exc:
+            last = exc
+            if attempt == 1:
+                LOG.info("Waiting for DNS resolution of %s (%d retries)...",
+                         h, retries)
+            if attempt < retries:
+                time.sleep(interval)
+    raise last
 
-        LOG.info("Attempt %d/%d failed to resolve %s", attempt, retries, host)
 
-        if attempt < retries:
-            time.sleep(interval)
-
-    LOG.warning("DNS did not resolve %s after %d retries", host, retries)
+def _bind_string(host, port):
+    """host:port for gunicorn, bracketing an IPv6 literal."""
+    if ':' in str(host) and not str(host).startswith('['):
+        return '[%s]:%s' % (host, port)
+    return '%s:%s' % (host, port)
 
 
 def main():
@@ -170,7 +176,14 @@ def main():
 
     LOG.info("Server on http://%(host)s:%(port)s with %(workers)s",
              {'host': host, 'port': port, 'workers': workers})
-    _wait_for_host_dns_resolution(host)
+    # Bind the resolved literal, not the name; see _resolve_bind_host().
+    try:
+        bind = _bind_string(_resolve_bind_host(host), port)
+    except socket.gaierror as exc:
+        LOG.error("fm-api cannot resolve bind host %(host)s: %(err)s. "
+                  "Exiting so pmon restarts it.", {'host': host, 'err': exc})
+        sys.exit(1)
+    LOG.info("fm-api binding on %(bind)s", {'bind': bind})
     systemd.notify_once()
 
     LOG.debug("Configuration:")
@@ -180,7 +193,7 @@ def main():
     # lsb status check greps the process listing for the service name, and
     # gunicorn would otherwise retitle the process to just "gunicorn: master".
     _GunicornApp(application, {
-        'bind': ('[%s]:%s' % (host, port)) if (':' in str(host) and not str(host).startswith('[')) else ('%s:%s' % (host, port)),
+        'bind': bind,
         'workers': workers,
         'worker_class': 'gthread',
         'threads': CONF.api.api_threads,
@@ -192,6 +205,7 @@ def main():
         'accesslog': None,
         'errorlog': '-',
         'loglevel': 'info',
+        'logger_class': _OsloLogger,
     }).run()
 
 
