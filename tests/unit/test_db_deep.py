@@ -14,6 +14,19 @@ from tests import constants as TC
 class TestDbSqlalchemyApi(unittest.TestCase):
     """Test db/sqlalchemy/api.py with mocked DB."""
 
+    def setUp(self):
+        # Read methods scope their session with an explicit
+        # "with _session_for_read() as session:" block, so stub the helper
+        # instead of letting it reach for a real engine.
+        self._read_patcher = mock.patch(
+            'fm.db.sqlalchemy.api._session_for_read')
+        msr = self._read_patcher.start()
+        self.read_session = mock.MagicMock()
+        msr.return_value.__enter__ = mock.MagicMock(
+            return_value=self.read_session)
+        msr.return_value.__exit__ = mock.MagicMock(return_value=False)
+        self.addCleanup(self._read_patcher.stop)
+
     def _get_api(self):
         from fm.db.sqlalchemy import api
         return api
@@ -172,12 +185,9 @@ class TestDbSqlalchemyApi(unittest.TestCase):
     def test_model_query(self):
         api = self._get_api()
         model = mock.MagicMock()
-        ctx = mock.MagicMock()
-        ctx._db_session = mock.MagicMock()
-        with mock.patch('eventlet.greenthread.getcurrent',
-                        return_value=ctx):
-            result = api.model_query(model)
-            self.assertIsNotNone(result)
+        session = mock.MagicMock()
+        result = api.model_query(model, session=session)
+        self.assertIsNotNone(result)
 
 
 if __name__ == '__main__':

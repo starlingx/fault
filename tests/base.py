@@ -227,9 +227,20 @@ class BaseDbTestCase(unittest.TestCase):
             'fm.db.sqlalchemy.api.model_query')
         self.mq = self.patcher.start()
         self.mq.return_value = make_mock_query()
+        # Read methods scope their session with an explicit
+        # "with _session_for_read() as session:" block, so the helper must be
+        # stubbed for every DB test (writes use _mock_write()).
+        self.read_patcher = mock.patch(
+            'fm.db.sqlalchemy.api._session_for_read')
+        msr = self.read_patcher.start()
+        self.read_session = mock.MagicMock()
+        msr.return_value.__enter__ = mock.MagicMock(
+            return_value=self.read_session)
+        msr.return_value.__exit__ = mock.MagicMock(return_value=False)
         self.conn = api.Connection()
 
     def tearDown(self):
+        self.read_patcher.stop()
         self.patcher.stop()
 
     def _call(self, method_name, *args, **kwargs):
