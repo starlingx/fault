@@ -6,6 +6,8 @@
 
 """SQLAlchemy storage backend."""
 
+import contextvars
+
 from oslo_log import log
 from oslo_config import cfg
 from oslo_utils import uuidutils
@@ -53,21 +55,45 @@ class _SessionContext(object):
     sharing one context are treated as nested transactions and the first to
     finish releases a session the other is still using.
 
-    A fresh instance is created per ``_session_for_read()`` /
-    ``_session_for_write()`` call, so each ``with`` block owns an independent
-    session regardless of whether the request is being executed by an eventlet
-    greenthread or an OS thread. Previously this context was the current
-    greenthread (``eventlet.greenthread.getcurrent()``), which tied correctness
-    to eventlet being the concurrency provider.
+    One instance is held per concurrency context (see
+    ``_get_session_context()``), so it is reused for the duration of a unit of
+    work but never shared between concurrent ones. Previously this context was
+    the current greenthread (``eventlet.greenthread.getcurrent()``), which tied
+    correctness to eventlet being the concurrency provider.
     """
 
 
+_session_context = contextvars.ContextVar("fm_db_session_context", default=None)
+
+
+def _get_session_context():
+    """Return this unit of work's enginefacade context, creating it on first use.
+
+    ``contextvars`` provides one context per eventlet greenthread, per OS thread
+    and per asyncio Task, so the object is REUSED for the duration of a request --
+    letting enginefacade reuse its transaction state and a warm pooled connection
+    -- but is never SHARED between concurrent requests.
+
+    Creating a fresh object per call instead gives a scope nested inside
+    another its own transaction rather than joining the outer one. Sharing
+    one object across concurrent
+    requests is the opposite failure, and is what a module-level
+    ``threading.local()`` caused while eventlet greenthreads still served
+    requests.
+    """
+    ctx = _session_context.get()
+    if ctx is None:
+        ctx = _SessionContext()
+        _session_context.set(ctx)
+    return ctx
+
+
 def _session_for_read():
-    return enginefacade.reader.using(_SessionContext())
+    return enginefacade.reader.using(_get_session_context())
 
 
 def _session_for_write():
-    return enginefacade.writer.using(_SessionContext())
+    return enginefacade.writer.using(_get_session_context())
 
 
 def _paginate_query(model, limit=None, marker=None, sort_key=None,
