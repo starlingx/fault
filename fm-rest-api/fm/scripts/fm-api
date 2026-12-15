@@ -48,7 +48,7 @@ status()
         # is not visible there and a healthy service would be reported dead and
         # restarted. Measured on a controller: `ps -p $pid | grep fm-api` FAILS
         # while `ps -p $pid -o args --no-headers | grep fm-api` passes.
-        if ps -p $pid -o args --no-headers | grep $NAME &> /dev/null ; then
+        if ps -p $pid -o args --no-headers | grep $NAME >/dev/null 2>&1 ; then
             echo "$NAME is running"
             return 0
         fi
@@ -111,9 +111,9 @@ stop ()
     echo -n "Stopping ${NAME}: "
     if [ -f $PIDFILE ]; then
         # SIGTERM is a graceful shutdown for gunicorn: workers finish their
-        # requests for up to graceful_timeout (30 s). Wait a little longer
-        # before SIGKILL so in-flight requests are not cut off.
-        start-stop-daemon --stop --quiet --retry TERM/35/KILL/5 --oknodo --pidfile $PIDFILE
+        # requests for up to graceful_timeout (10 s, fm/cmd/api.py). Wait a
+        # little longer before SIGKILL so in-flight requests are not cut off.
+        start-stop-daemon --stop --quiet --retry TERM/15/KILL/5 --oknodo --pidfile $PIDFILE
     fi
 
     confirm_stop

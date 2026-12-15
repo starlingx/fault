@@ -21,12 +21,12 @@ import time
 
 from oslo_config import cfg
 from oslo_log import log as logging
-from oslo_service import systemd
 
 import logging as std_logging
 
 from gunicorn.app import base as gunicorn_base
 from gunicorn import glogging
+from gunicorn.workers import gthread
 
 from fm.common.i18n import _
 from fm.api import app
@@ -41,9 +41,15 @@ api_opts = [
                help=_('listen port for fm api')),
     cfg.IntOpt('api_workers', default=2,
                help=_("number of api workers")),
-    cfg.IntOpt('api_threads', default=25,
+    cfg.IntOpt('api_threads', default=100, min=1,
                help=_("number of threads per api worker. Replaces the "
-                      "concurrency the eventlet GreenPool used to provide.")),
+                      "concurrency the eventlet GreenPool (100 greenthreads "
+                      "per worker) used to provide.")),
+    cfg.IntOpt('client_socket_timeout', default=10, min=0,
+               help=_("seconds a client connection may stay idle while a "
+                      "request is read or a response is written; 0 means "
+                      "no limit. Keep it at or below haproxy's "
+                      "'timeout http-request' (10 s), which fronts fm-api.")),
     cfg.IntOpt('limit_max',
                default=2000,
                help='the maximum number of items returned in a single '
@@ -72,6 +78,17 @@ class _OsloLogger(glogging.Logger):
         for handler in list(self.error_log.handlers):
             self.error_log.removeHandler(handler)
         self.error_log.propagate = True
+
+    def exception(self, msg, *args, **kwargs):
+        # gthread logs any socket error while it reads a request as ERROR with
+        # a traceback. A client that hits client_socket_timeout is expected
+        # (that is the point of the timeout), and a flood of stalled clients
+        # would otherwise flood the log. Keep everything else as is.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, TimeoutError):
+            self.debug("%s client socket timed out: %s", msg, exc)
+            return
+        super(_OsloLogger, self).exception(msg, *args, **kwargs)
 
 
 class _GunicornApp(gunicorn_base.BaseApplication):
@@ -103,6 +120,42 @@ class _GunicornApp(gunicorn_base.BaseApplication):
 
     def load(self):
         return self._application
+
+
+# TCP keepalive on accepted connections, so a peer that disappears without a
+# FIN or RST (powered off, network cut) is dropped after about 60 s.
+_TCP_KEEPIDLE = 30
+_TCP_KEEPINTVL = 10
+_TCP_KEEPCNT = 3
+
+
+class _FmThreadWorker(gthread.ThreadWorker):
+    """gthread worker that bounds how long one client can hold a thread.
+
+    NOTE(eventlet-removal): gthread makes an accepted socket blocking with no
+    timeout before a worker thread reads the request, so a client that sends
+    part of a request and stops holds that thread until it goes away, and a
+    handful of such clients make fm-api stop answering. eventlet.wsgi set
+    client_socket_timeout (900 s) and SO_KEEPALIVE on every connection. Do
+    the same here: each recv/send gives up after client_socket_timeout
+    seconds, and keepalive detects dead peers.
+    """
+
+    def handle(self, conn):
+        timeout = CONF.api.client_socket_timeout
+        if timeout:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE,
+                                 _TCP_KEEPIDLE)
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL,
+                                 _TCP_KEEPINTVL)
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT,
+                                 _TCP_KEEPCNT)
+        except OSError as exc:
+            LOG.debug("could not set TCP keepalive: %s", exc)
+        return super(_FmThreadWorker, self).handle(conn)
 
 
 def _resolve_bind_host(host, interval=1, retries=90):
@@ -184,7 +237,6 @@ def main():
                   "Exiting so pmon restarts it.", {'host': host, 'err': exc})
         sys.exit(1)
     LOG.info("fm-api binding on %(bind)s", {'bind': bind})
-    systemd.notify_once()
 
     LOG.debug("Configuration:")
     CONF.log_opt_values(LOG, std_logging.DEBUG)
@@ -195,13 +247,23 @@ def main():
     _GunicornApp(application, {
         'bind': bind,
         'workers': workers,
-        'worker_class': 'gthread',
+        'worker_class': _FmThreadWorker,
         'threads': CONF.api.api_threads,
         'proc_name': 'fm-api',
         'timeout': 75,
-        'graceful_timeout': 30,
+        # Workers finish in-flight requests for up to 10 s on SIGTERM.
+        # gunicorn closes the listener as soon as the stop starts, so this is
+        # also how long fm-api refuses connections on a restart with a slow
+        # request in flight. 10 s keeps that under VIM's 20 s alarm check.
+        # /etc/init.d/fm-api waits 15 s before SIGKILL.
+        'graceful_timeout': 10,
         'keepalive': 2,
         'backlog': 2048,
+        # eventlet.wsgi accepted request lines up to 8192 bytes and header
+        # lines up to 16384; gunicorn's defaults are 4094 and 8190, and it
+        # caps the request line at 8190. Long alarm filters go in the URL.
+        'limit_request_line': 8190,
+        'limit_request_field_size': 16384,
         'accesslog': None,
         'errorlog': '-',
         'loglevel': 'info',
