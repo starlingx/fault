@@ -10,14 +10,14 @@
 #    See the License for the specific language governing permissions and
 #    limitations under the License.
 #
-# Copyright (c) 2018-2022 Wind River Systems, Inc.
+# Copyright (c) 2018-2022, 2026 Wind River Systems, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
 #
 
 
-from oslo_service import service
-from oslo_service import wsgi
+import os
+
 from oslo_config import cfg
 from oslo_log import log
 import pecan
@@ -26,13 +26,24 @@ from fm.api import config
 from fm.api import hooks
 from fm.api import middleware
 from fm.common import policy
-from fm.common.i18n import _
 
 CONF = cfg.CONF
 
 LOG = log.getLogger(__name__)
 
-_launcher = None
+DEFAULT_PASTE_CONFIG = '/etc/fm/api-paste.ini'
+
+# puppet (fm::api) and devstack write the paste file path as
+# [api] api_paste_config. Registered here, at import, because
+# fm.cmd.api loads the paste app before it registers its other [api]
+# options.
+paste_opts = [
+    cfg.StrOpt('api_paste_config',
+               default=DEFAULT_PASTE_CONFIG,
+               help='Paste configuration file for fm-api; a relative '
+                    'path is looked up in the configuration directories'),
+]
+CONF.register_opts(paste_opts, group='api')
 
 
 def get_pecan_config():
@@ -64,27 +75,32 @@ def setup_app(config=None):
     return app
 
 
+def paste_config_path():
+    """The paste file to load, from [api] api_paste_config."""
+    path = CONF.api.api_paste_config or DEFAULT_PASTE_CONFIG
+    if not os.path.isabs(path):
+        found = CONF.find_file(path)
+        if not found:
+            raise cfg.ConfigFilesNotFoundError([path])
+        path = found
+    return os.path.abspath(path)
+
+
 def load_paste_app(app_name=None):
     """Loads a WSGI app from a paste config file."""
     if app_name is None:
-        app_name = cfg.CONF.prog
+        app_name = CONF.prog
 
-    loader = wsgi.Loader(cfg.CONF)
-    app = loader.load_app(app_name)
-    return app
+    # EVR-LAZY: oslo_service.wsgi does `import eventlet` at module scope,
+    # unconditionally and regardless of which oslo.service backend is selected, so
+    # importing it here pulls eventlet into every process that merely loads this
+    # app - including one served by a real WSGI server under the threading backend.
+    # paste.deploy is what wsgi.Loader wraps, so call it directly.
+    from paste import deploy
+    path = paste_config_path()
+    LOG.info("Loading app %s from %s", app_name, path)
+    return deploy.loadapp('config:%s' % path, name=app_name)
 
 
 def app_factory(global_config, **local_conf):
     return setup_app()
-
-
-def serve(api_service, conf, workers=1):
-    global _launcher
-    if _launcher:
-        raise RuntimeError(_('serve() can only be called once'))
-
-    _launcher = service.launch(conf, api_service, workers=workers)
-
-
-def wait():
-    _launcher.wait()
