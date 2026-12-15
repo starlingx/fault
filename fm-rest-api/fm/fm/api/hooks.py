@@ -152,7 +152,11 @@ class AuditLogging(hooks.PecanHook):
         url_path = urlparse(state.request.path_qs).path
 
         def json_post_data(rest_state):
-            if 'form-data' in rest_state.request.headers.get('Content-Type'):
+            # A request without a body, such as a DELETE from curl, may carry
+            # no Content-Type. gunicorn then leaves CONTENT_TYPE out of the
+            # environ and the header reads as None.
+            content_type = rest_state.request.headers.get('Content-Type') or ''
+            if 'form-data' in content_type:
                 return " POST: {}".format(rest_state.request.params)
             try:
                 if not hasattr(rest_state.request, 'json'):

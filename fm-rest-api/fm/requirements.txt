@@ -1,3 +1,4 @@
 WSME  # MIT
 oic
 pyjwkest
+gunicorn  # real WSGI server, replaces oslo_service.wsgi (eventlet)

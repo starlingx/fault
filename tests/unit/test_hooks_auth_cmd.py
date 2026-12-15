@@ -83,6 +83,21 @@ class TestHooksCover(unittest.TestCase):
             }.get(k, d))
         al.after(state)
 
+    def test_audit_no_content_type(self):
+        # A DELETE without a Content-Type header must still be audited.
+        al = hooks.AuditLogging()
+        state = self._make_state('DELETE')
+        state.request.headers.get = mock.MagicMock(
+            side_effect=lambda k, d=None: {
+                'X-User-Id': 'uid', 'X-Tenant-Id': 'tid',
+                'X-User-Domain-Name': 'D',
+            }.get(k, d))
+        with mock.patch.object(hooks, 'auditLOG') as audit_log:
+            al.after(state)
+        audit_log.exception.assert_not_called()
+        self.assertEqual(1, audit_log.info.call_count)
+        self.assertIn('"DELETE /v1/alarms', audit_log.info.call_args[0][0])
+
     def test_access_policy_enforce_exception(self):
         import webob.exc
         hook = hooks.AccessPolicyHook()
