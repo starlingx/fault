@@ -23,4 +23,5 @@ PIP_PACKAGES="
         fm \
         fm_api \
         fm_core \
+        gunicorn \
         WSME"
