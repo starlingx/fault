@@ -79,6 +79,8 @@ FM_LOG_ID_HOST_DISCOVERED = ALARM_GROUP_MAINTENANCE + ".020"
 
 # System Config Alarm id
 FM_ALARM_ID_SYSCONFIG_OUT_OF_DATE = ALARM_GROUP_SYSCONFIG + ".001"
+FM_ALARM_ID_MULTIPLEX_CONTROLLERS_BELOW_MINIMUM = \
+    ALARM_GROUP_SYSCONFIG + ".005"
 
 # This CONFIG_REQD alarm ID is deprecated and commented out to avoid its
 # alarm id .010 from being unintentinally reused for some unrelated purpose.
